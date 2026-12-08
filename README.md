@@ -35,13 +35,27 @@
 
 ## 安装方式
 
-### 方式一：使用 `skills` CLI 一键安装（推荐）
+### 方式一：让 AI 帮你自动安装（推荐，零门槛）
+
+直接复制下面这句话，发送给你正在使用的 AI 助手（如 Claude Code、Antigravity、Codex、Cursor 等支持 Skill 的工具），AI 会自动帮你完成下载与配置：
+
+```text
+请帮我下载并安装这个技能（Skill）：https://github.com/jieqinghua/kids-craft-homework
+```
+
+安装完成后，直接发送孩子的作业要求或老师通知截图即可开始使用。
+
+### 方式二：手动安装
+
+1. **下载压缩包导入**：点击本页面右上角的 **Code → Download ZIP** 下载并解压，将整个 `kids-craft-homework` 文件夹导入或复制到你的 AI 工具的 Skills 目录中。
+2. **命令行安装**（适合习惯终端的用户）：
 
 ```bash
+# 一键安装
 npx skills add jieqinghua/kids-craft-homework
 ```
 
-### 方式二：手动克隆到 Agent Skill 目录
+或按工具手动克隆到对应目录：
 
 ```bash
 # Claude Code
@@ -53,10 +67,6 @@ git clone https://github.com/jieqinghua/kids-craft-homework.git ~/.codex/skills/
 # Antigravity / Gemini
 git clone https://github.com/jieqinghua/kids-craft-homework.git ~/.gemini/config/skills/kids-craft-homework
 ```
-
-### 方式三：腾讯 WorkBuddy
-
-本仓库的 [SKILL.md](SKILL.md) 已内置 WorkBuddy 平台所需的完整 Frontmatter 元数据（`version`、`display_name`、`display_name_en`、`description_zh`、`description_en`），可直接打包上传或在本地导入使用。
 
 ---
 
