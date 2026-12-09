@@ -23,12 +23,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
-    from PIL import Image, ImageDraw, ImageFilter  # type: ignore
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter  # type: ignore
 
     PIL_AVAILABLE = True
 except Exception:
@@ -117,6 +118,478 @@ def file_to_data_uri(path: Path) -> str:
     raw = path.read_bytes()
     b64 = base64.b64encode(raw).decode("ascii")
     return f"data:{mime};base64,{b64}"
+
+
+# ---------------------------------------------------------------------------
+# Contour-aware background removal, sticker-sheet splitting, curved die-cut
+# outlines, and straight-edge truncation auditing (Pillow-only, zero OpenCV)
+# ---------------------------------------------------------------------------
+
+
+def _remove_outer_white_bg(
+    im: Any,
+    white_thresh: int = 236,
+    sat_thresh: int = 28,
+) -> Any:
+    """
+    Remove ONLY the exterior white/near-white background reachable from the image
+    border using C-accelerated flood-fill, preserving all interior white fills
+    (clouds, eyes, white banner interiors enclosed by outlines).
+    """
+    rgba = im.convert("RGBA")
+    w, h = rgba.size
+    pad = 2
+    padded = Image.new("RGBA", (w + 2 * pad, h + 2 * pad), (255, 255, 255, 255))
+    padded.paste(rgba, (pad, pad), rgba)
+
+    r, g, b, a = padded.split()
+    min_c = ImageChops.darker(ImageChops.darker(r, g), b)
+    max_c = ImageChops.lighter(ImageChops.lighter(r, g), b)
+    sat = ImageChops.subtract(max_c, min_c)
+
+    is_bright = min_c.point(lambda v: 255 if v >= white_thresh else 0)
+    is_low_sat = sat.point(lambda v: 255 if v <= sat_thresh else 0)
+    is_white_bg = ImageChops.darker(is_bright, is_low_sat)
+    is_trans = a.point(lambda v: 255 if v < 30 else 0)
+    bg_cand = ImageChops.lighter(is_white_bg, is_trans)
+
+    # Native-C flood-fill from outer border (0, 0) marks ONLY exterior background as 128
+    ImageDraw.floodfill(bg_cand, (0, 0), 128, thresh=0)
+
+    fg_alpha = bg_cand.point(lambda v: 0 if v == 128 else 255)
+    # Keep original alpha softness inside foreground
+    final_alpha = ImageChops.darker(fg_alpha, a)
+    padded.putalpha(final_alpha)
+    return padded.crop((pad, pad, pad + w, pad + h))
+
+
+def _find_alpha_components(
+    alpha_im: Any,
+    work_max_dim: int = 420,
+    merge_gap_px: int = 0,
+) -> Tuple[int, int, List[Dict[str, Any]], bytearray]:
+    """
+    Find 4-connected foreground components on a downscaled working mask.
+    Returns (ww, wh, components_list, label_grid_bytes_or_int_list_proxy).
+    """
+    ow, oh = alpha_im.size
+    scale = min(1.0, work_max_dim / float(max(ow, oh, 1)))
+    ww = max(1, int(round(ow * scale)))
+    wh = max(1, int(round(oh * scale)))
+
+    small = alpha_im.resize((ww, wh), Image.Resampling.BILINEAR)
+    # Optional dilation bridges tiny detached accents (e.g., floating sparkles/eyes)
+    dil_px = int(round(merge_gap_px * scale))
+    if dil_px > 0:
+        steps = max(1, (dil_px + 1) // 2)
+        for _ in range(steps):
+            small = small.filter(ImageFilter.MaxFilter(3))
+
+    raw = small.tobytes()
+    visited = bytearray(ww * wh)
+    labels = [0] * (ww * wh)
+    comps: List[Dict[str, Any]] = []
+    cid = 0
+
+    for idx in range(ww * wh):
+        if raw[idx] <= 20 or visited[idx]:
+            continue
+        cid += 1
+        q = deque([idx])
+        visited[idx] = 1
+        labels[idx] = cid
+        min_x = ww
+        min_y = wh
+        max_x = 0
+        max_y = 0
+        area = 0
+        touches_border = False
+        while q:
+            cur = q.popleft()
+            y, x = divmod(cur, ww)
+            area += 1
+            if x < min_x:
+                min_x = x
+            if x > max_x:
+                max_x = x
+            if y < min_y:
+                min_y = y
+            if y > max_y:
+                max_y = y
+            if x == 0 or y == 0 or x == ww - 1 or y == wh - 1:
+                touches_border = True
+            # 4-neighbors
+            if x > 0:
+                ni = cur - 1
+                if not visited[ni] and raw[ni] > 20:
+                    visited[ni] = 1
+                    labels[ni] = cid
+                    q.append(ni)
+            if x + 1 < ww:
+                ni = cur + 1
+                if not visited[ni] and raw[ni] > 20:
+                    visited[ni] = 1
+                    labels[ni] = cid
+                    q.append(ni)
+            if y > 0:
+                ni = cur - ww
+                if not visited[ni] and raw[ni] > 20:
+                    visited[ni] = 1
+                    labels[ni] = cid
+                    q.append(ni)
+            if y + 1 < wh:
+                ni = cur + ww
+                if not visited[ni] and raw[ni] > 20:
+                    visited[ni] = 1
+                    labels[ni] = cid
+                    q.append(ni)
+
+        comps.append(
+            {
+                "cid": cid,
+                "area": area,
+                "work_bbox": (min_x, min_y, max_x + 1, max_y + 1),
+                "orig_bbox": (
+                    max(0, int(math.floor(min_x / scale)) - 2),
+                    max(0, int(math.floor(min_y / scale)) - 2),
+                    min(ow, int(math.ceil((max_x + 1) / scale)) + 2),
+                    min(oh, int(math.ceil((max_y + 1) / scale)) + 2),
+                ),
+                "touches_border": touches_border,
+            }
+        )
+
+    return ww, wh, comps, labels  # type: ignore[return-value]
+
+
+def clean_part_image(
+    im: Any,
+    white_thresh: int = 236,
+    sat_thresh: int = 28,
+    drop_border_debris: bool = True,
+) -> Any:
+    """
+    Isolate a single cut-out part on transparent alpha:
+    1) Edge-seeded flood-fill removes exterior white background (keeping interior whites).
+    2) Removes tiny disconnected stray specks and disconnected neighbor corners on borders.
+    3) Tightly trims to the true foreground silhouette (+2px pad).
+    """
+    rgba = _remove_outer_white_bg(im, white_thresh=white_thresh, sat_thresh=sat_thresh)
+    alpha = rgba.getchannel("A")
+    ow, oh = rgba.size
+    ww, wh, comps, labels = _find_alpha_components(alpha, work_max_dim=420, merge_gap_px=2)
+    if not comps:
+        return rgba
+
+    main_area = max(c["area"] for c in comps)
+    keep_ids = set()
+    for c in comps:
+        ratio = c["area"] / float(max(main_area, 1))
+        if ratio < 0.008:
+            continue
+        if drop_border_debris and c["touches_border"] and ratio < 0.12:
+            continue
+        keep_ids.add(c["cid"])
+    if not keep_ids:
+        keep_ids.add(max(comps, key=lambda c: c["area"])["cid"])
+
+    if len(keep_ids) < len(comps):
+        keep_bytes = bytes(255 if lbl in keep_ids else 0 for lbl in labels)
+        keep_small = Image.frombytes("L", (ww, wh), keep_bytes)
+        keep_small = keep_small.filter(ImageFilter.MaxFilter(3))
+        keep_full = keep_small.resize((ow, oh), Image.Resampling.BILINEAR)
+        keep_full = keep_full.point(lambda v: 255 if v >= 80 else 0)
+        new_alpha = ImageChops.darker(alpha, keep_full)
+        rgba.putalpha(new_alpha)
+
+    bbox = rgba.getchannel("A").getbbox()
+    if not bbox:
+        return rgba
+    x0, y0, x1, y1 = bbox
+    pad = 2
+    cropped = rgba.crop((max(0, x0 - pad), max(0, y0 - pad), min(ow, x1 + pad), min(oh, y1 + pad)))
+    return cropped
+
+
+def cmd_clean_part(
+    input_path: Path,
+    out_path: Path,
+    white_thresh: int = 236,
+    sat_thresh: int = 28,
+) -> Dict[str, Any]:
+    if not PIL_AVAILABLE:
+        raise RuntimeError("Pillow (PIL) is required for 'clean-part'.")
+    im = Image.open(input_path)
+    cleaned = clean_part_image(im, white_thresh=white_thresh, sat_thresh=sat_thresh)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cleaned.save(str(out_path))
+    return {
+        "input": str(input_path),
+        "output": str(out_path),
+        "size_px": list(cleaned.size),
+        "aspect_ratio": round(cleaned.size[0] / max(cleaned.size[1], 1), 4),
+        "ok": True,
+    }
+
+
+def cmd_split_sheet(
+    sheet_path: Path,
+    out_dir: Path,
+    white_thresh: int = 236,
+    sat_thresh: int = 28,
+    min_area_pct: float = 0.25,
+    merge_gap_px: int = 6,
+) -> Dict[str, Any]:
+    """
+    Split a white-background isolated sticker sheet into individual transparent RGBA
+    PNG parts along their true organic contours (zero straight-line neighbor overlap).
+    """
+    if not PIL_AVAILABLE:
+        raise RuntimeError("Pillow (PIL) is required for 'split-sheet'.")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    raw_im = Image.open(sheet_path)
+    rgba = _remove_outer_white_bg(raw_im, white_thresh=white_thresh, sat_thresh=sat_thresh)
+    alpha = rgba.getchannel("A")
+    ow, oh = rgba.size
+    ww, wh, comps, labels = _find_alpha_components(alpha, work_max_dim=480, merge_gap_px=merge_gap_px)
+    min_work_area = max(12, int(round(ww * wh * (min_area_pct / 100.0))))
+    valid = [c for c in comps if c["area"] >= min_work_area]
+    # Reading order: top-to-bottom bands, then left-to-right
+    band_h = max(1, wh // 6)
+    valid.sort(key=lambda c: (c["work_bbox"][1] // band_h, c["work_bbox"][0]))
+
+    preview = raw_im.convert("RGB")
+    pdraw = ImageDraw.Draw(preview)
+
+    items: List[Dict[str, Any]] = []
+    for idx, comp in enumerate(valid, start=1):
+        cid = comp["cid"]
+        mask_bytes = bytes(255 if lbl == cid else 0 for lbl in labels)
+        mask_small = Image.frombytes("L", (ww, wh), mask_bytes).filter(ImageFilter.MaxFilter(3))
+        mask_full = mask_small.resize((ow, oh), Image.Resampling.BILINEAR).point(
+            lambda v: 255 if v >= 80 else 0
+        )
+        part_alpha = ImageChops.darker(alpha, mask_full)
+        x0, y0, x1, y1 = comp["orig_bbox"]
+        sub = rgba.crop((x0, y0, x1, y1))
+        sub.putalpha(part_alpha.crop((x0, y0, x1, y1)))
+        tight = sub.getchannel("A").getbbox()
+        if not tight:
+            continue
+        tx0, ty0, tx1, ty1 = tight
+        pad = 2
+        final = sub.crop(
+            (max(0, tx0 - pad), max(0, ty0 - pad), min(sub.size[0], tx1 + pad), min(sub.size[1], ty1 + pad))
+        )
+        out_file = out_dir / f"item_{idx:02d}.png"
+        final.save(str(out_file))
+
+        # Draw preview box
+        bx0, by0, bx1, by1 = x0 + tx0, y0 + ty0, x0 + tx1, y0 + ty1
+        pdraw.rectangle([bx0, by0, bx1, by1], outline=(37, 99, 235), width=3)
+        pdraw.rectangle([bx0, by0, bx0 + 46, by0 + 24], fill=(37, 99, 235))
+        pdraw.text((bx0 + 6, by0 + 5), f"#{idx}", fill=(255, 255, 255))
+
+        items.append(
+            {
+                "index": idx,
+                "file": str(out_file),
+                "size_px": list(final.size),
+                "aspect_ratio": round(final.size[0] / max(final.size[1], 1), 4),
+                "sheet_bbox_px": [bx0, by0, bx1, by1],
+            }
+        )
+
+    preview_path = out_dir / "sheet_preview.png"
+    preview.save(str(preview_path))
+    return {
+        "sheet": str(sheet_path),
+        "preview": str(preview_path),
+        "count": len(items),
+        "items": items,
+    }
+
+
+def _make_contour_diecut_png(
+    src_path: Path,
+    part_w_mm: float,
+    part_h_mm: float,
+    trim_mm: float,
+    out_path: Path,
+) -> Optional[Path]:
+    """
+    For a transparent RGBA PNG part, bake a smooth curved sticker-style dashed
+    cut outline hugging the true outer silhouette at `trim_mm` distance.
+    Returns out_path if successful, or None if the image has no real transparency.
+    """
+    if not PIL_AVAILABLE or src_path.suffix.lower() not in {".png", ".webp"}:
+        return None
+    try:
+        im = Image.open(src_path).convert("RGBA")
+    except Exception:
+        return None
+    alpha = im.getchannel("A")
+    lo_a, hi_a = alpha.getextrema()
+    if lo_a >= 20 or hi_a <= 20:
+        # Fully opaque rectangle or fully transparent — keep standard dashed box
+        return None
+
+    # Work at ~160 DPI (~6.3 px/mm) capped cleanly for crispness + speed
+    target_px_per_mm = 6.3
+    art_w_px = max(24, int(round(part_w_mm * target_px_per_mm)))
+    art_h_px = max(24, int(round(part_h_mm * target_px_per_mm)))
+    # Preserve source crispness if higher-res up to 1400px
+    src_w, src_h = im.size
+    if max(src_w, src_h) > max(art_w_px, art_h_px) and max(src_w, src_h) <= 1400:
+        scale_up = min(1400.0 / max(src_w, src_h), max(src_w / max(art_w_px, 1), src_h / max(art_h_px, 1)))
+        art_w_px = max(24, int(round(art_w_px * scale_up)))
+        art_h_px = max(24, int(round(art_h_px * scale_up)))
+        target_px_per_mm = art_w_px / max(part_w_mm, 0.1)
+
+    trim_px = max(4, int(round(trim_mm * target_px_per_mm)))
+    art_resized = im.resize((art_w_px, art_h_px), Image.Resampling.LANCZOS)
+
+    total_w = art_w_px + 2 * trim_px
+    total_h = art_h_px + 2 * trim_px
+    canvas_a = Image.new("L", (total_w, total_h), 0)
+    canvas_a.paste(art_resized.getchannel("A"), (trim_px, trim_px))
+    binary_a = canvas_a.point(lambda v: 255 if v >= 32 else 0)
+
+    # Smooth circular-ish dilation to trim_px using MaxFilter(5) steps
+    halo = binary_a
+    dilate_radius = max(2, trim_px - 2)
+    steps = max(1, int(round(dilate_radius / 2.0)))
+    for _ in range(steps):
+        halo = halo.filter(ImageFilter.MaxFilter(5))
+    # Smooth jagged corners gently
+    halo = halo.filter(ImageFilter.GaussianBlur(radius=1.2)).point(lambda v: 255 if v >= 120 else 0)
+
+    outer = halo.filter(ImageFilter.MaxFilter(5))
+    ring = ImageChops.subtract(outer, halo)
+
+    # Create diagonal dashed pattern mask (native-C tile)
+    dash_px = max(6, int(round(2.4 * target_px_per_mm)))
+    period = dash_px * 2
+    tile = Image.new("L", (period, period), 0)
+    tdraw = ImageDraw.Draw(tile)
+    for y in range(period):
+        for x in range(period):
+            if ((x + y) % period) < dash_px:
+                tdraw.point((x, y), fill=255)
+    dash_mask = Image.new("L", (total_w, total_h), 0)
+    for ty in range(0, total_h, period):
+        for tx in range(0, total_w, period):
+            dash_mask.paste(tile, (tx, ty))
+
+    dashed_ring = ImageChops.darker(ring, dash_mask)
+
+    out_im = Image.new("RGBA", (total_w, total_h), (255, 255, 255, 255))
+    cut_layer = Image.new("RGBA", (total_w, total_h), (140, 148, 160, 255))
+    out_im.paste(cut_layer, (0, 0), dashed_ring)
+    out_im.paste(art_resized, (trim_px, trim_px), art_resized)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_im.save(str(out_path))
+    return out_path
+
+
+def audit_part_image(
+    part: Dict[str, Any],
+    file_path: Optional[Path],
+) -> Tuple[List[str], List[str]]:
+    """
+    Inspect a raster cut-out part for common slicing failures:
+    - Nearly empty junk part (< 2.5% non-white/non-transparent content)
+    - Severe aspect-ratio distortion (> 12% mismatch vs manifest mm dimensions)
+    - Straight-edge truncation (opaque colored/dark content pressed flush along a long edge)
+    Returns (hard_errors, edge_warnings).
+    """
+    errors: List[str] = []
+    warnings: List[str] = []
+    if not PIL_AVAILABLE or not file_path or not file_path.is_file():
+        return errors, warnings
+    if file_path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp", ".bmp"}:
+        return errors, warnings
+
+    pid = int(part["id"])
+    label = str(part.get("label", ""))
+    exp_w = float(part["w_mm"])
+    exp_h = float(part["h_mm"])
+    allow_flat = bool(part.get("allow_flat_edge", False))
+
+    try:
+        im = Image.open(file_path).convert("RGBA")
+    except Exception:
+        return errors, warnings
+
+    iw, ih = im.size
+    # 1. Aspect ratio check
+    if iw > 0 and ih > 0 and exp_w > 0 and exp_h > 0:
+        img_ar = iw / float(ih)
+        man_ar = exp_w / float(exp_h)
+        ar_diff = abs(img_ar - man_ar) / max(man_ar, 1e-4) * 100.0
+        if ar_diff > 12.0:
+            errors.append(
+                f"Part #{pid} ({label}) aspect mismatch: image {iw}x{ih} (AR {img_ar:.2f}) vs "
+                f"manifest {exp_w:.1f}x{exp_h:.1f}mm (AR {man_ar:.2f}, diff {ar_diff:.1f}%)."
+            )
+
+    # Downscale to ~240px for fast content & flush-edge inspection
+    scale = min(1.0, 240.0 / float(max(iw, ih, 1)))
+    sw = max(8, int(round(iw * scale)))
+    sh = max(8, int(round(ih * scale)))
+    small = im.resize((sw, sh), Image.Resampling.BILINEAR)
+    px = small.tobytes()
+
+    # Build foreground mask: opaque AND non-white
+    fg = bytearray(sw * sh)
+    fg_count = 0
+    for i in range(sw * sh):
+        o = i * 4
+        r, g, b, a = px[o], px[o + 1], px[o + 2], px[o + 3]
+        if a > 40 and (r < 242 or g < 242 or b < 242):
+            fg[i] = 1
+            fg_count += 1
+
+    content_ratio = fg_count / float(sw * sh)
+    if content_ratio < 0.025:
+        errors.append(
+            f"Part #{pid} ({label}) is nearly empty (only {content_ratio * 100:.1f}% non-white content) — "
+            f"likely a mis-cropped or empty junk piece."
+        )
+
+    # 2. Straight-edge truncation check (unless explicitly allowed, e.g. page borders)
+    if not allow_flat:
+        def max_run(vals: List[int]) -> int:
+            best = cur = 0
+            for v in vals:
+                if v:
+                    cur += 1
+                    if cur > best:
+                        best = cur
+                else:
+                    cur = 0
+            return best
+
+        top_strip = [1 if (fg[x] or fg[sw + x]) else 0 for x in range(sw)]
+        bot_strip = [1 if (fg[(sh - 1) * sw + x] or fg[(sh - 2) * sw + x]) else 0 for x in range(sw)]
+        left_strip = [1 if (fg[y * sw] or fg[y * sw + 1]) else 0 for y in range(sh)]
+        right_strip = [1 if (fg[y * sw + sw - 1] or fg[y * sw + sw - 2]) else 0 for y in range(sh)]
+
+        edge_checks = [
+            ("top", max_run(top_strip) / float(sw)),
+            ("bottom", max_run(bot_strip) / float(sw)),
+            ("left", max_run(left_strip) / float(sh)),
+            ("right", max_run(right_strip) / float(sh)),
+        ]
+        clipped = [f"{name} ({pct * 100:.0f}%)" for name, pct in edge_checks if pct >= 0.24]
+        if clipped:
+            warnings.append(
+                f"Part #{pid} ({label}) has flush straight-edge contact on {', '.join(clipped)} — "
+                f"inspect for accidental straight-line crop truncation (use reference-guided split-sheet for overlapping elements, or set allow_flat_edge: true if genuinely flat)."
+            )
+
+    return errors, warnings
 
 
 @dataclass
@@ -439,6 +912,7 @@ def verify_layout(
         by_part.setdefault(pl.tile.part_id, []).append(pl)
 
     part_reports: List[Dict[str, Any]] = []
+    edge_warnings: List[str] = []
     max_err_pct = 0.0
     for p in printable_parts:
         pid = int(p["id"])
@@ -473,8 +947,13 @@ def verify_layout(
         err_h = abs(rec_h - expected_h) / max(expected_h, 0.001) * 100.0
         err = round(max(err_w, err_h), 4)
         max_err_pct = max(max_err_pct, err)
-        status = "PASS" if err < 2.0 else "FAIL"
-        if status == "FAIL":
+
+        img_errs, img_warns = audit_part_image(p, pls[0].tile.file_path)
+        issues.extend(img_errs)
+        edge_warnings.extend(img_warns)
+
+        status = "PASS" if (err < 2.0 and not img_errs) else "FAIL"
+        if err >= 2.0:
             issues.append(
                 f"Part #{pid} scale mismatch: expected {expected_w}x{expected_h}mm, "
                 f"reconstructed {rec_w}x{rec_h}mm ({err:.2f}%)."
@@ -489,6 +968,7 @@ def verify_layout(
                 "scale_error_pct": err,
                 "tile_count": len(pls),
                 "sheets": sorted({pl.page_index + 2 for pl in pls}),  # PDF page numbers (Page 1 = guide)
+                "edge_warnings": img_warns,
                 "status": status,
             }
         )
@@ -506,6 +986,7 @@ def verify_layout(
         "max_scale_error_pct": round(max_err_pct, 4),
         "blank_text_zones_count": len(blank_zones),
         "issues": issues,
+        "edge_warnings": edge_warnings,
         "parts": part_reports,
     }
 
@@ -622,7 +1103,9 @@ def render_cut_sheets_html(
     margin_mm: float,
     ruler_svg: str,
     data_uris: Dict[Path, str],
+    diecut_uris: Optional[Dict[Path, str]] = None,
 ) -> List[str]:
+    diecut_uris = diecut_uris or {}
     by_page: Dict[int, List[Placement]] = {}
     for pl in placements:
         by_page.setdefault(pl.page_index, []).append(pl)
@@ -642,17 +1125,46 @@ def render_cut_sheets_html(
                 f"{t.tile_code} {t.label} ({t.tile_w_mm/10:.1f}×{t.tile_h_mm/10:.1f}cm)"
                 f"{rot_tag}{seam_str}"
             )
-            art_html = render_tile_visual_html(t, data_uris, pl.rotated)
+            dc_uri = (
+                diecut_uris.get(t.file_path)
+                if (not t.is_tiled and t.file_path and t.file_path in diecut_uris)
+                else None
+            )
+            if dc_uri:
+                # Curved contour-following die-cut PNG already includes TRIM_MM halo & dashed outline
+                full_w = t.tile_w_mm + 2 * TRIM_MM
+                full_h = t.tile_h_mm + 2 * TRIM_MM
+                img_tag = (
+                    f'<img src="{dc_uri}" style="width:{full_w:.3f}mm;height:{full_h:.3f}mm;'
+                    f'max-width:none;display:block;pointer-events:none;"/>'
+                )
+                if pl.rotated:
+                    body_html = (
+                        f'<div style="position:relative;width:{full_h:.3f}mm;height:{full_w:.3f}mm;overflow:hidden;">'
+                        f'<div style="position:absolute;top:0;left:{full_h:.3f}mm;transform-origin:0 0;transform:rotate(90deg);">'
+                        f'{img_tag}</div></div>'
+                    )
+                else:
+                    body_html = img_tag
+                box_inner = (
+                    f'  <div style="width:{art_w + 2*TRIM_MM:.3f}mm;height:{art_h + 2*TRIM_MM:.3f}mm;'
+                    f'box-sizing:border-box;background:#FFFFFF;">{body_html}</div>'
+                )
+            else:
+                art_html = render_tile_visual_html(t, data_uris, pl.rotated)
+                box_inner = (
+                    f'  <div style="width:{art_w + 2*TRIM_MM:.3f}mm;height:{art_h + 2*TRIM_MM:.3f}mm;'
+                    f'border:0.35mm dashed #9CA3AF;padding:{TRIM_MM:.2f}mm;box-sizing:border-box;background:#FFFFFF;">'
+                    f'    {art_html}'
+                    f'  </div>'
+                )
             items_html.append(
                 f'<div style="position:absolute;left:{pl.box_x_mm:.3f}mm;top:{pl.box_y_mm:.3f}mm;'
                 f'width:{pl.box_w_mm:.3f}mm;height:{pl.box_h_mm:.3f}mm;box-sizing:border-box;">'
                 f'  <div style="height:{LABEL_H_MM:.2f}mm;line-height:{LABEL_H_MM:.2f}mm;font-size:2.4mm;'
                 f'color:#4B5563;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">'
                 f'{html.escape(label_text)}</div>'
-                f'  <div style="width:{art_w + 2*TRIM_MM:.3f}mm;height:{art_h + 2*TRIM_MM:.3f}mm;'
-                f'border:0.35mm dashed #9CA3AF;padding:{TRIM_MM:.2f}mm;box-sizing:border-box;background:#FFFFFF;">'
-                f'    {art_html}'
-                f'  </div>'
+                f'{box_inner}'
                 f'</div>'
             )
 
@@ -688,6 +1200,7 @@ def generate_print_pack_html(
     master_uri: Optional[str],
     out_html: Path,
     lineart_placements: Optional[List[Placement]] = None,
+    diecut_uris: Optional[Dict[Path, str]] = None,
 ) -> None:
     lineart_placements = lineart_placements or []
     title = html.escape(str(manifest.get("title", "亲子手绘作业剪贴打印包")))
@@ -824,6 +1337,7 @@ def generate_print_pack_html(
         margin_mm=margin_mm,
         ruler_svg=ruler_svg,
         data_uris=data_uris,
+        diecut_uris=diecut_uris,
     )
     if has_lineart:
         cut_pages_html.extend(
@@ -837,6 +1351,7 @@ def generate_print_pack_html(
                 margin_mm=margin_mm,
                 ruler_svg=ruler_svg,
                 data_uris=data_uris,
+                diecut_uris=diecut_uris,
             )
         )
 
@@ -960,7 +1475,7 @@ def _build_recon_items_html(
             )
         else:
             inner = f'<div style="width:100%;height:100%;background:#fde68a;font-size:11px;">{html.escape(t.tile_code)}</div>'
-        seam_outline = "1px dashed rgba(230,126,34,0.75)" if t.is_tiled else "1px dashed rgba(37,99,235,0.35)"
+        seam_outline = "1px dashed rgba(230,126,34,0.75)" if t.is_tiled else "none"
         items.append(
             f'<div style="position:absolute;left:{left_px:.2f}px;top:{top_px:.2f}px;'
             f'width:{w_px:.2f}px;height:{h_px:.2f}px;overflow:hidden;outline:{seam_outline};">'
@@ -1061,6 +1576,22 @@ def generate_verify_html(
         verification["max_scale_error_pct"],
         lineart_verification["max_scale_error_pct"] if lineart_verification else 0.0,
     )
+    all_issues = list(verification.get("issues", []))
+    all_warns = list(verification.get("edge_warnings", []))
+    alert_blocks: List[str] = []
+    if all_issues:
+        items_li = "".join(f"<li>{html.escape(m)}</li>" for m in all_issues)
+        alert_blocks.append(
+            f'<div style="background:#FEE2E2;border:1px solid #EF4444;color:#991B1B;border-radius:8px;padding:10px 14px;margin-bottom:14px;font-size:13px;">'
+            f'<b>校验未通过（必须修复后再交付）：</b><ul style="margin:6px 0 0 18px;padding:0;">{items_li}</ul></div>'
+        )
+    if all_warns:
+        items_li = "".join(f"<li>{html.escape(m)}</li>" for m in all_warns)
+        alert_blocks.append(
+            f'<div style="background:#FEF3C7;border:1px solid #F59E0B;color:#92400E;border-radius:8px;padding:10px 14px;margin-bottom:14px;font-size:13px;">'
+            f'<b>边缘完整性警告（请检查是否发生直线强切截断）：</b><ul style="margin:6px 0 0 18px;padding:0;">{items_li}</ul></div>'
+        )
+
     la_summary = " ｜ 含浅灰线稿拆件同步校验" if has_lineart else ""
     doc = f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -1090,6 +1621,7 @@ def generate_verify_html(
     </div>
     <span class="badge">{badge_text}</span>
   </div>
+  {"".join(alert_blocks)}
 
   <div class="grid">
     <div class="card">
@@ -1328,6 +1860,8 @@ def crop_parts_from_master_if_needed(
             x1 = min(mw, int(round((float(p["x_mm"]) + float(p["w_mm"])) / tw_mm * mw)))
             y1 = min(mh, int(round((float(p["y_mm"]) + float(p["h_mm"])) / th_mm * mh)))
             cropped = src_im.crop((x0, y0, x1, y1))
+            if not p.get("skip_clean", False):
+                cropped = clean_part_image(cropped, drop_border_debris=not bool(p.get("allow_flat_edge", False)))
             dst = crop_dir / f"part_{int(p['id']):02d}.png"
             cropped.save(str(dst))
             p[field_key] = str(dst)
@@ -1439,6 +1973,25 @@ def cmd_pack(manifest_path: Path, out_dir: Path, skip_pdf: bool = False) -> Dict
             verification["issues"].extend(
                 f"[lineart] {msg}" for msg in lineart_verification["issues"]
             )
+        if lineart_verification.get("edge_warnings"):
+            verification["edge_warnings"].extend(
+                f"[lineart] {msg}" for msg in lineart_verification["edge_warnings"]
+            )
+
+    # Generate curved contour-following die-cut PNGs for non-tiled transparent RGBA parts
+    diecut_uris: Dict[Path, str] = {}
+    if PIL_AVAILABLE and manifest.get("contour_cut_lines", True):
+        diecut_dir = out_dir / "_diecut_cache"
+        seen_dc: set = set()
+        for idx_pl, pl in enumerate(list(placements) + list(lineart_placements)):
+            t = pl.tile
+            if t.is_tiled or not t.file_path or t.file_path in seen_dc:
+                continue
+            seen_dc.add(t.file_path)
+            dc_dst = diecut_dir / f"dc_{idx_pl:03d}_{t.file_path.stem}.png"
+            dc_out = _make_contour_diecut_png(t.file_path, t.tile_w_mm, t.tile_h_mm, TRIM_MM, dc_dst)
+            if dc_out and dc_out.is_file():
+                diecut_uris[t.file_path] = file_to_data_uri(dc_out)
 
     print_html = out_dir / "print_pack.html"
     verify_html = out_dir / "verify_reconstruction.html"
@@ -1455,6 +2008,7 @@ def cmd_pack(manifest_path: Path, out_dir: Path, skip_pdf: bool = False) -> Dict
         master_uri,
         print_html,
         lineart_placements=lineart_placements,
+        diecut_uris=diecut_uris,
     )
     generate_verify_html(
         manifest,
@@ -1628,6 +2182,26 @@ def main() -> int:
     p_line.add_argument("--gray", type=int, default=192, help="Darkest line gray level (185-205, default 192)")
     p_line.add_argument("--thin", type=int, default=1, help="Gentle line-thinning passes (0-2, default 1)")
 
+    p_clean = sub.add_parser(
+        "clean-part",
+        help="Remove exterior white background (preserving interior whites), drop edge debris, and tight-trim",
+    )
+    p_clean.add_argument("--input", required=True, help="Input part PNG/JPG")
+    p_clean.add_argument("--out", required=True, help="Output transparent RGBA PNG")
+    p_clean.add_argument("--white-thresh", type=int, default=236, help="Min RGB channel for background white")
+    p_clean.add_argument("--sat-thresh", type=int, default=28, help="Max RGB spread for background white")
+
+    p_split = sub.add_parser(
+        "split-sheet",
+        help="Auto-split a white-background isolated sticker sheet into clean contour-masked RGBA parts",
+    )
+    p_split.add_argument("--sheet", required=True, help="Input white-background sticker sheet PNG/JPG")
+    p_split.add_argument("--out", required=True, help="Output directory for item_01.png, item_02.png, ...")
+    p_split.add_argument("--white-thresh", type=int, default=236, help="Min RGB channel for background white")
+    p_split.add_argument("--sat-thresh", type=int, default=28, help="Max RGB spread for background white")
+    p_split.add_argument("--min-area-pct", type=float, default=0.25, help="Minimum component area % of sheet")
+    p_split.add_argument("--merge-gap-px", type=int, default=6, help="Gap (px) to merge nearby tiny accents")
+
     args = parser.parse_args()
     if args.cmd == "check-env":
         print(json.dumps(cmd_check_env(), ensure_ascii=False, indent=2))
@@ -1639,6 +2213,23 @@ def main() -> int:
     if args.cmd == "lighten-lineart":
         res = cmd_lighten_lineart(
             Path(args.input), Path(args.out), target_gray=args.gray, thin_passes=args.thin
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "clean-part":
+        res = cmd_clean_part(
+            Path(args.input), Path(args.out), white_thresh=args.white_thresh, sat_thresh=args.sat_thresh
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "split-sheet":
+        res = cmd_split_sheet(
+            Path(args.sheet),
+            Path(args.out),
+            white_thresh=args.white_thresh,
+            sat_thresh=args.sat_thresh,
+            min_area_pct=args.min_area_pct,
+            merge_gap_px=args.merge_gap_px,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0

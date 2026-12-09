@@ -88,10 +88,16 @@ When the user wants printable cut-and-paste materials, **confirm these two manda
 ### Decomposition & Exact-Scale Packing Rules
 Read [print-and-verify-spec.md](./references/print-and-verify-spec.md) for the complete specification. Key invariants:
 1. **1:1 Real-World Millimeter Scaling**: Every part's print size is computed strictly from its bounding box on the **target artwork paper** (e.g., A3 `420×297mm`), NEVER scaled down to fit the print paper.
-2. **Clean Cut-Out Extraction (Color + Optional Line-Art Twin)**:
-   - In **Image-gen mode (Primary)**: extract clean isolated parts (via mask/connected-component segmentation with smooth white trim margin, or consistent isolated white-background part extraction scaled strictly to the master bounding boxes). Never leave messy background rectangles around irregular shapes. If the user also requested the tracing line-art edition, pass the verified light-gray `lineart_image` (or per-part `lineart_file`) with `"include_lineart_parts": true` so each part's line-art twin is decomposed at identical 1:1 scale (keeping text blank on line-art sheets by default).
-   - In **Code/SVG mode (Fallback Only)**: export each `<g data-part-id="...">` layer directly with transparent/white background and exact target `mm` coordinates `(x_mm, y_mm, w_mm, h_mm)`. If the user also requested the tracing line-art edition, export the matching ultra-thin light-gray (`#BCBCBC`, `0.28 mm`, text blanked) twin SVG/PNG for each part (`lineart_file`).
-3. **Cut Guides & Labeling**: Give each part a `3–5mm` white trim buffer, a light-gray dashed cut contour/box (`#999999`), and a clear part tag (`#1`, `#2`, ...).
+2. **Occlusion-Aware Clean Cut-Out Extraction (NEVER Straight-Line Slice Overlapping Parts!)**:
+   - **HARD RULE FOR OVERLAPPING ELEMENTS & CURVED BANNERS**: In a flattened raster master image, overlapping objects (e.g., sun behind clouds, tower behind kids holding flags) and curved banners with text inside **CANNOT** be extracted cleanly by rectangular `crop_from_master` or by slapping a white rectangle over text/neighbors—that slices off limbs/rays/flags, leaves severed neighbor pieces stuck to edges, and bites straight flat chunks into curved borders.
+   - **In Image-gen mode (Primary — Reference-Guided Sticker-Sheet Extraction)**:
+     1. First plan the **layer stacking order (`z_index` from back to front)**: e.g., background borders (`z=10`) → rear objects like sun/tower/buildings (`z=20`) → foreground overlays like clouds/kids/flags/title banner (`z=30`) → floating small stickers like stars/hearts (`z=40`).
+     2. For **all overlapping elements and any curved banner/frame that needs text blanked**, pass the approved master design as a visual reference to the image-gen/image-edit model and generate **1–3 clean "Isolated Cut-Out Sticker Sheets"** on pure solid `#FFFFFF` white with wide empty white gaps between elements so NO two items touch—explicitly instructing the model to **complete every occluded/hidden contour cleanly** (whole sun rays, whole tower without the kid's hand, whole kids with intact flags, completely empty curved title banner with intact inner wavy border and NO text).
+     3. Run `python3 <skill_dir>/scripts/craft_layout.py split-sheet --sheet <sticker_sheet.png> --out <parts_dir>` to extract every item along its **true organic contour** onto a transparent RGBA PNG (automatically removing exterior white while preserving interior white clouds/eyes/banners!).
+     4. Only for parts that ALREADY sit completely isolated on pure white paper in the master with zero overlap (e.g., an isolated name/class box), you may crop loosely and run `craft_layout.py clean-part` to strip outer white and edge debris. **NEVER** group scattered small decorations (like stars across half the page) into one giant sparse rectangle—extract them as individual clean stickers.
+     5. If the user also requested the tracing line-art edition, generate/extract the matching ultra-thin light-gray (`#BCBCBC`, text blanked) sticker sheet and pass `lineart_file` per part with `"include_lineart_parts": true`.
+   - **In Code/SVG mode (Fallback Only)**: export each `<g data-part-id="...">` layer directly with transparent background and exact target `mm` coordinates `(x_mm, y_mm, w_mm, h_mm)` and `z_index`. If tracing line-art was requested, export the matching ultra-thin light-gray (`#BCBCBC`, `0.28 mm`, text blanked) twin SVG/PNG (`lineart_file`).
+3. **Curved Contour Cut Guides & Labeling**: Transparent RGBA cut-out parts automatically receive a **smooth contour-following dashed cut line** `3 mm` outside their true organic silhouette (no blunt rectangular boxes around organic shapes!), plus a clear part tag (`#1`, `#2`, ...). Mark genuinely straight page-edge border strips with `"allow_flat_edge": true`.
 4. **Oversized Elements (`> printable area`)**: If any single element still exceeds the print paper's printable area (e.g., an A3 banner > 190mm wide on A4), automatically slice it into tiles with a **10mm glue overlap tab (粘贴重叠区)** and matching alignment markers (`#3-A ↔ #3-B`).
 5. **Layout Engine Selection (Graceful Environment Adaptation)**:
    - First check environment capabilities:
@@ -101,18 +107,20 @@ Read [print-and-verify-spec.md](./references/print-and-verify-spec.md) for the c
 
 ---
 
-## Step 5: Mandatory Reconstruction Verification Gate
+## Step 5: Mandatory Reconstruction & Cut-Sheet Visual Gate
 
-**Never deliver the final PDF without completing this check.**
+**Never deliver the final PDF without completing BOTH the reconstruction check AND a page-by-page inspection of the cut-out sheets.**
 
-1. Reconstruct the virtual target artwork canvas (e.g., A3 `420×297mm`) using **ONLY the actual print-ready part files and their exact final print `mm` dimensions** placed at their assembly coordinates.
-2. Inspect the Side-by-Side comparison (`verify_compare.png` via `read_file`, or rendered screenshot of `verify_reconstruction.html`) against the user-approved master design.
-3. Verify every item on the checklist:
-   - [ ] **Scale & Aspect Accuracy**: Every part matches its original proportion on the master canvas (width/height error `< 2%`, zero unintended stretching).
-   - [ ] **Completeness**: No missing parts, no accidentally cropped edges, and every oversized tile has intact 10mm overlap tabs. If tracing line-art was also requested, confirm every printable part's line-art cut-out twin is verified in the reconstruction check at identical 1:1 scale with clean light-gray thin lines and blanked text.
-   - [ ] **Printable Safe Margin**: Every packed piece stays strictly inside the print paper's safe margins (default 10mm).
-   - [ ] **Text Blanking Fidelity**: If the user chose "do not print text", confirm zero residual printed text inside handwriting zones and clean blank space reserved.
-4. If any discrepancy is found, fix the part bounds/extraction/layout and re-run verification before Step 6.
+1. Reconstruct the virtual target artwork canvas (e.g., A3 `420×297mm`) using **ONLY the actual transparent print-ready part files and their exact final print `mm` dimensions** layered in `z_index` order at their assembly coordinates.
+2. Inspect **BOTH**:
+   - `verify_compare.png` (and `layout_plan.json` → `verification.issues` & `verification.edge_warnings`), AND
+   - **Every cut-out page of `print_pack.pdf` (Pages 2..N)** via `read_file` (or rendered screenshots).
+3. Verify every item on this hard checklist:
+   - [ ] **Zero Straight-Line Edge Truncation / Severed Details**: Inspect every cut-out shape individually—confirm ZERO chopped arms/flags/rays/stars, ZERO stray chunks of neighboring objects stuck to a part, ZERO straight white-rectangle bites into curved banners/clouds, and ZERO `verification.edge_warnings` left unexplained.
+   - [ ] **Proper Z-Order Layering & Occlusion Completion**: In the transparent reconstruction (`verify_compare.png`), foreground parts sit cleanly over rear parts (e.g., clouds over sun, kids over tower) with intact contours when separated.
+   - [ ] **Scale, Aspect & Completeness**: Every part matches its original proportion on the master canvas (scale error `< 2%`, zero aspect stretching, zero nearly-empty junk pieces, intact 10mm overlap tabs on oversized tiles). If tracing line-art was also requested, confirm every line-art cut-out twin matches 1:1 with clean ultra-thin light-gray lines and blanked text.
+   - [ ] **Printable Safe Margin & Text Blanking Fidelity**: Every packed piece stays strictly inside safe margins (default 10mm), and when "do not print text" is chosen, zero printed text remains inside handwriting zones while keeping banner curves 100% intact.
+4. If ANY edge truncation, stray neighbor pixel, white-box bite, or distortion is found, fix the offending part (re-extract via isolated sticker sheet / `clean-part`) and re-run verification before Step 6.
 
 ---
 

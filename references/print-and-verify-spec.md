@@ -26,20 +26,43 @@ Every cut-out part must carry:
 - `lineart_file` *(optional)*: path to the matching ultra-thin light-gray tracing line-art PNG/SVG for this part when the user requested **both** tracing line-art and cut-and-paste printing.
 
 ### Strategy by Rendering Mode
-- **Image-Gen Mode (Primary — Bitmap Master)**:
-  - **Option A — Clean Segmentation/Extraction**: When elements sit on a light uniform background with clear gaps, compute each element's normalized bounding box `(nx, ny, nw, nh)` relative to the master image, map directly to target paper millimeters (`x_mm = nx * target_w_mm`, etc.), crop with `3–4 mm` buffer, remove background to pure white/transparent, and verify clean edges.
-  - **Option B — Isolated Consistent Stickers Scaled to Master BBoxes**: When elements overlap tightly in the master bitmap, measure each part's exact bounding box on the master design in `mm`, generate/render each part cleanly on a pure white background matching the master's art style, trim tightly, and scale strictly to `(w_mm, h_mm)` from the master bounding box.
-  - **Text Blanking on Bitmaps**: If text sits inside a banner/frame, cleanly erase/fill the interior of the banner/frame with pure white (and optional faint light-gray handwriting lines) before packing, OR omit the text part and mark the blank writing box on the Assembly Guide.
-- **Code/SVG Mode (Fallback Only — When No Image-Gen Model Exists)**:
-  - Export each `<g data-part-id="...">` as its own SVG or 300 DPI PNG using its exact `mm` bounding box.
-  - Remove outer drop shadows (`#paper-shadow`) from printable cut-outs so printed shapes cut cleanly.
-  - When `text_mode == "blank"`, hide `[data-category="text"]` groups inside frames/banners and omit purely text parts (`is_text: true`).
+
+#### 1. Image-Gen Mode (Primary — Bitmap Master)
+> **CRITICAL ANTI-TRUNCATION RULE**: **NEVER** slice overlapping elements (e.g., Sun behind Clouds, Kids in front of Tower) out of the flattened master with straight rectangular `crop_from_master`, and **NEVER** erase text inside a curved rainbow/cloud banner by pasting an opaque white rectangle over it! Both destroy organic edges and produce unusable print cut-outs.
+
+- **Method A (Mandatory for Overlapping Elements & Curved Blanked Banners) — Reference-Guided Isolated Sticker Sheets + `split-sheet`**:
+  1. Map every part's stacking order (`z_index`: lower = pasted onto the paper first, higher = pasted on top) and measure its target bounding box `(x_mm, y_mm, w_mm, h_mm)` on the approved master canvas.
+  2. Feed the approved master design as visual reference to the image-gen / image-edit model and generate **1–3 clean "Isolated Cut-Out Sticker Sheets"** on a **pure solid `#FFFFFF` white background** with wide empty white gaps between parts so **NO two parts touch**:
+     - Prompt blueprint: *"Using the attached artwork as strict style/color/proportion reference, draw ONLY these separated individual cut-out elements arranged neatly on a pure solid `#FFFFFF` white background with generous blank white space between every item so nothing touches or overlaps: [list items]. **Complete any parts that were hidden behind foreground objects in the reference** (e.g., complete full sun rays, complete building/tower without hands covering it, complete characters holding full intact flags). For the title banner/frame, draw its curved decorative border completely intact and **leave the interior 100% pure white with NO text inside**. Flat 2D scan, crisp black outlines, vibrant matching colors, NO drop shadows, NO boxes, NO borders, NO labels."*
+     - When tracing line-art is also requested, generate the matching ultra-thin light-gray (`#BCBCBC`, text blanked) isolated sticker sheet(s) in the exact same way (and run `lighten-lineart` if the model outputs dark lines).
+  3. Split each sticker sheet cleanly along every item's **true organic contour** with zero neighbor bleed:
+     ```bash
+     python3 <skill_dir>/scripts/craft_layout.py split-sheet \
+       --sheet sticker_sheet_01.png \
+       --out ./parts_color
+     ```
+     Inspect `parts_color/sheet_preview.png` via `read_file` to map `item_01.png`, `item_02.png`, ... to their exact part IDs. Each output PNG automatically has transparent exterior alpha (preserving interior white clouds/eyes/banners!) and tight contour trim.
+  4. **Preserve Natural Aspect Ratio**: When entering each extracted PNG into `manifest.json`, match `w_mm / h_mm` to the trimmed PNG's natural aspect ratio (within `< 8%`) so nothing stretches!
+- **Method B (Allowed ONLY for Completely Non-Overlapping Isolated Parts on Pure White) — `clean-part`**:
+  - If an element in the master image already floats on pure white paper with clear white margin all around (zero touching neighbors), crop loosely around it and clean it into a transparent contour-trimmed PNG:
+    ```bash
+    python3 <skill_dir>/scripts/craft_layout.py clean-part \
+      --input raw_crop.png \
+      --out parts/part_08.png
+    ```
+  - **Scattered Small Decorations Rule**: Never wrap widely scattered stars/hearts across half the page into one giant mostly-empty rectangle. Either extract each small sticker cleanly via `split-sheet` or cluster tight groups cleanly.
+  - **Flat Page-Edge Borders**: If a part is intentionally a flat straight border strip flush with the edge of the paper (e.g., bottom grass/wave strip), set `"allow_flat_edge": true` in `manifest.json` so the truncation detector knows the flat edge is intentional.
+
+#### 2. Code/SVG Mode (Fallback Only — When No Image-Gen Model Exists)
+- Export each `<g data-part-id="...">` as its own SVG or transparent 300 DPI PNG using its exact `mm` bounding box and `z_index`.
+- Remove outer drop shadows (`#paper-shadow`) from printable cut-outs so printed shapes cut cleanly.
+- When `text_mode == "blank"`, hide `[data-category="text"]` groups inside frames/banners and omit purely text parts (`is_text: true`).
 
 ---
 
 ## 3. Packing, Trim Buffers & Oversized Tile Splitting
 
-1. **Trim Margin & Cut Line**: Add `3 mm` white buffer around each part and draw a thin light-gray dashed outline (`#999999`, `0.35 mm` stroke) around the trim boundary, plus a small label (`#1 太阳 65×65mm`) just outside the cut line.
+1. **Curved Contour Cut Line & Trim Buffer**: For every non-tiled transparent RGBA PNG part (produced by `split-sheet` or `clean-part`), `craft_layout.py` automatically generates a **smooth contour-following light-gray dashed cut outline** `3 mm` outside the true organic silhouette (hugging curved rays, clouds, characters, and banners instead of blunt straight boxes!), plus a clear label (`#1 太阳 6.5×6.5cm`) just outside the part. Tiled oversized parts and opaque/SVG parts use a `3 mm` white buffer with a neat light-gray dashed outline (`#9CA3AF`).
 2. **2D Bin Packing**: Pack parts onto the minimum number of print pages using exact `mm` dimensions. Parts may be rotated `90°` on the print sheet to save paper (never change their physical `w_mm × h_mm` aspect ratio!).
 3. **Oversized Parts (`> printable area`)**:
    - First try fitting the part rotated `90°` on the print sheet.
@@ -125,14 +148,15 @@ Outputs inside `./output_pack/`:
 
 ---
 
-## 5. Mandatory Reconstruction Verification Criteria
+## 5. Mandatory Reconstruction & Cut-Sheet Verification Criteria
 
-Before delivering `print_pack.pdf`, inspect `layout_plan.json` (`verification` section) AND visually check `verify_compare.png` (or a screenshot of `verify_reconstruction.html`):
+Before delivering `print_pack.pdf`, inspect `layout_plan.json` (`verification.issues` and `verification.edge_warnings`), visually check `verify_compare.png`, **AND visually inspect every cut-out page of `print_pack.pdf` (Pages 2..N)**:
 
-1. **Zero Out-of-Bounds Errors**: `verification.all_within_print_margins == true`.
-2. **Exact Scale Fidelity**: `verification.max_scale_error_pct < 2.0` (target `0.0%`). Every reconstructed part sits at the exact position and aspect ratio seen on the approved master design.
-3. **Oversized Seams Intact**: Any tiled part displays its `10 mm` overlap tab clearly, and overlapping tiles reassemble to the exact full `w_mm × h_mm`.
-4. **Text Blanking Verified**: When `text_mode == "blank"`, verify zero printed text leaks into handwriting areas and the Assembly Guide highlights each blank text zone cleanly.
+1. **Zero Edge Truncation or Severed Details**: Confirm `verification.edge_warnings` has zero unexplained flat-cut warnings, and visually confirm on Pages 2..N that NO part has chopped limbs/flags/rays/stars, NO stray chunk of a neighboring element is attached, and NO curved banner has straight white-rectangle bites.
+2. **Proper Z-Order Stacking**: Transparent parts layer cleanly from back (`z_index` low) to front (`z_index` high) in `verify_compare.png`, matching the approved master design.
+3. **Zero Out-of-Bounds, Empty Junk, or Aspect Distortion**: `verification.passed == true`, `all_within_print_margins == true`, `max_scale_error_pct < 2.0`, zero nearly-empty parts (`< 2.5%` content), and zero aspect-ratio mismatches (`> 12%`).
+4. **Oversized Seams Intact**: Any tiled part displays its `10 mm` overlap tab clearly, and overlapping tiles reassemble to the exact full `w_mm × h_mm`.
+5. **Text Blanking Verified**: When `text_mode == "blank"`, verify zero printed text leaks into handwriting areas and curved banner inner borders remain completely intact.
 
 ---
 
