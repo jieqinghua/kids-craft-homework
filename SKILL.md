@@ -1,6 +1,6 @@
 ---
 name: kids-craft-homework
-version: 1.0.0
+version: 1.1.0
 display_name: 亲子手绘作业助手
 display_name_en: Kids Craft Homework Assistant
 description_zh: "协助幼儿园及小学生家长完成绘画、剪贴画、手抄报与亲子手工作业：自动解读老师通知，生成亮彩可爱手绘设计稿与浅灰细线临摹线稿（文字默认留空），支持按 A3/8K/4K/A4 等目标纸张 1:1 拆解分层剪贴素材、自动排布到家用打印纸并经拼合尺寸校验后导出可打印 PDF。"
